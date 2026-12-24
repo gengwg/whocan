@@ -51,6 +51,8 @@ type projectInfo struct {
 	Path          string    `json:"path_with_namespace"`
 	DefaultBranch string    `json:"default_branch"`
 	EmptyRepo     bool      `json:"empty_repo"`
+	Archived      bool      `json:"archived"`
+	DeletionOn    string    `json:"marked_for_deletion_on"`
 	Namespace     namespace `json:"namespace"`
 }
 
@@ -79,7 +81,14 @@ const (
 	administrator = 60
 )
 
-var roles = map[int]string{10: "Guest", 15: "Planner", 20: "Reporter", 30: "Developer", 40: "Maintainer", 50: "Owner"}
+var roles = map[int]string{5: "Minimal Access", 10: "Guest", 15: "Planner", 20: "Reporter", 30: "Developer", 40: "Maintainer", 50: "Owner"}
+
+func roleName(level int) string {
+	if name, ok := roles[level]; ok {
+		return name
+	}
+	return fmt.Sprintf("access level %d", level)
+}
 
 // GitLab's only wildcard is `*`, and it spans `/` (`production/*`).
 func matches(pattern, branch string) bool {
@@ -92,7 +101,8 @@ func permits(e accessLevel, m member, groups map[int][]member) bool {
 	case e.DeployKeyID != nil, e.MemberRoleID != nil:
 		return false
 	case e.UserID != nil:
-		return *e.UserID == m.ID
+		// Naming someone does not lift them above their role.
+		return *e.UserID == m.ID && m.AccessLevel >= developer
 	case e.GroupID != nil:
 		return slices.ContainsFunc(groups[*e.GroupID], func(g member) bool {
 			return g.ID == m.ID && g.State == "active" && g.AccessLevel >= developer
@@ -182,12 +192,12 @@ func decide(rules []protectedBranch, members []member, branch, action string, gr
 // not people anyone can hand a merge to.
 var tokenBot = regexp.MustCompile(`^(project|group)_\d+_bot_`)
 
-// effective keeps active human members only, at their highest access level:
-// members/all can list one user once per membership source.
-func effective(all []member) []member {
+// effective keeps active human members and the caller, at their highest access
+// level: members/all can list one user once per membership source.
+func effective(all []member, me member) []member {
 	best := map[int]member{}
 	for _, m := range all {
-		if m.State != "active" || tokenBot.MatchString(m.Username) {
+		if m.State != "active" || (m.ID != me.ID && tokenBot.MatchString(m.Username)) {
 			continue
 		}
 		if b, ok := best[m.ID]; !ok || m.AccessLevel > b.AccessLevel {
@@ -282,6 +292,21 @@ func glabGet(endpoint string, v any) error {
 	return json.Unmarshal(out, v)
 }
 
+func branchExists(base, name string) (bool, error) {
+	var found []struct {
+		Name string `json:"name"`
+	}
+	if err := glabGet(base+"repository/branches?search="+url.QueryEscape("^"+name+"$"), &found); err != nil {
+		return false, err
+	}
+	for _, b := range found {
+		if b.Name == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func developerInitialPush(legacy *int, defaults *defaultBranchProtection) (bool, error) {
 	if defaults != nil {
 		if defaults.DeveloperCanInitialPush {
@@ -337,8 +362,11 @@ func run(args []string, out io.Writer) (bool, error) {
 		project = url.PathEscape(args[0])
 	}
 	action := "merge"
-	if len(args) == 3 {
+	switch {
+	case len(args) == 3:
 		action = args[2]
+	case len(args) == 2 && (args[1] == "merge" || args[1] == "push"):
+		action, args = args[1], args[:1]
 	}
 	if action != "merge" && action != "push" {
 		return false, fmt.Errorf("action must be merge or push, got %q", action)
@@ -355,19 +383,33 @@ func run(args []string, out io.Writer) (bool, error) {
 	branch := proj.DefaultBranch
 	if len(args) >= 2 {
 		branch = args[1]
-	} else {
-		// In develop/main (git-flow) projects, day-to-day merges target develop.
-		var found []struct {
-			Name string `json:"name"`
-		}
-		if err := glabGet(base+"repository/branches?search="+url.QueryEscape("^develop$"), &found); err != nil {
-			return false, err
-		}
-		for _, b := range found {
-			if b.Name == "develop" {
-				branch = "develop"
+		// A push may create the branch; a merge needs it to be there.
+		if action == "merge" && branch != proj.DefaultBranch && !proj.EmptyRepo {
+			exists, err := branchExists(base, branch)
+			if err != nil {
+				return false, err
+			}
+			if !exists {
+				return false, fmt.Errorf("%s has no branch %q", proj.Path, branch)
 			}
 		}
+	} else {
+		// In develop/main (git-flow) projects, day-to-day merges target develop.
+		develop, err := branchExists(base, "develop")
+		if err != nil {
+			return false, err
+		}
+		if develop {
+			branch = "develop"
+		}
+	}
+	if proj.Archived || proj.DeletionOn != "" {
+		state := "archived"
+		if proj.DeletionOn != "" {
+			state = "scheduled for deletion"
+		}
+		fmt.Fprintf(out, "%s is %s: no one can %s\n", proj.Path, state, action)
+		return false, nil
 	}
 
 	var rules []protectedBranch
@@ -396,7 +438,7 @@ func run(args []string, out io.Writer) (bool, error) {
 		return false, err
 	}
 
-	projectMembers := effective(all)
+	projectMembers := effective(all, me)
 	members := candidates(projectMembers, me)
 	groups, err := glabGroupMembers(rules, branch, action)
 	if err != nil {
@@ -416,17 +458,20 @@ func run(args []string, out io.Writer) (bool, error) {
 	myRole := "not a member"
 	for _, m := range projectMembers {
 		if m.ID == me.ID {
-			myRole = roles[m.AccessLevel]
+			myRole = roleName(m.AccessLevel)
 		}
 	}
 	can := v.Administrators && me.IsAdmin && me.State == "active"
 	var names []string
 	for _, m := range v.Allowed {
 		can = can || m.ID == me.ID
+		if tokenBot.MatchString(m.Username) {
+			continue
+		}
 		if v.Administrators && m.IsAdmin {
 			continue
 		}
-		names = append(names, fmt.Sprintf("%s (%s)", m.Username, roles[m.AccessLevel]))
+		names = append(names, fmt.Sprintf("%s (%s)", m.Username, roleName(m.AccessLevel)))
 	}
 	if v.Administrators {
 		names = append(names, "instance administrators")

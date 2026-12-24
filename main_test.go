@@ -186,7 +186,7 @@ func TestEffectiveKeepsHighestActiveMembership(t *testing.T) {
 		{ID: 1, Username: "a", AccessLevel: 50, State: "blocked"},
 		{ID: 3, Username: "c", AccessLevel: 30, State: "awaiting"},
 		{ID: 4, Username: "project_123_bot_abc", AccessLevel: 40, State: "active"},
-	})
+	}, member{})
 	want := []member{{ID: 2, Username: "b", AccessLevel: 40, State: "active"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("effective = %v, want %v", got, want)
@@ -544,5 +544,90 @@ func TestRunNonmemberAdminDoesNotBypassMembershipGrants(t *testing.T) {
 		"can: no one\n"
 	if out.String() != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out.String(), want)
+	}
+}
+
+const unprotectedMe = `{"id":3,"username":"dev"}`
+
+// Without these checks a typo read as "unprotected ... can".
+func TestRunBranchMustExistToMerge(t *testing.T) {
+	responses := runResponses("", unprotectedMe)
+	responses["projects/42/repository/branches?search=%5Efeat%2Fx%24"] = `[]`
+	fakeGlab(t, responses)
+	var out bytes.Buffer
+	can, err := run([]string{"acme/demo", "feat/x", "merge"}, &out)
+	if err == nil || !strings.Contains(err.Error(), `no branch "feat/x"`) || can || out.Len() != 0 {
+		t.Errorf("can = %v, err = %v, output = %q", can, err, out.String())
+	}
+	// A push may create the branch.
+	if can, err := run([]string{"acme/demo", "feat/x", "push"}, &out); err != nil || !can {
+		t.Errorf("push: can = %v, err = %v", can, err)
+	}
+}
+
+func TestRunLoneActionUsesDefaultBranch(t *testing.T) {
+	responses := runResponses("", unprotectedMe)
+	responses["projects/42/repository/branches?search=%5Edevelop%24"] = `[]`
+	fakeGlab(t, responses)
+	var out bytes.Buffer
+	if _, err := run([]string{"acme/demo", "push"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out.String(), "acme/demo main push:") {
+		t.Errorf("output = %q", out.String())
+	}
+}
+
+// GitLab blocks both the same way.
+func TestRunArchivedOrDeletedProjectIsReadOnly(t *testing.T) {
+	for field, want := range map[string]string{
+		`"archived":true`:                       "is archived",
+		`"marked_for_deletion_on":"2026-12-20"`: "is scheduled for deletion",
+	} {
+		responses := runResponses("", unprotectedMe)
+		responses["projects/acme%2Fdemo"] = strings.Replace(responses["projects/acme%2Fdemo"], "{", "{"+field+",", 1)
+		fakeGlab(t, responses)
+		var out bytes.Buffer
+		can, err := run([]string{"acme/demo", "main", "merge"}, &out)
+		if err != nil || can || !strings.Contains(out.String(), want) {
+			t.Errorf("%s: can = %v, err = %v, output = %q", field, can, err, out.String())
+		}
+	}
+}
+
+func TestRunAnswersForAnAccessToken(t *testing.T) {
+	responses := runResponses("", `{"id":8,"username":"project_42_bot_abc"}`)
+	responses["--paginate projects/42/members/all?per_page=100"] = `[
+		{"id":8,"username":"project_42_bot_abc","access_level":40,"state":"active"},
+		{"id":9,"username":"project_42_bot_other","access_level":40,"state":"active"},
+		{"id":3,"username":"dev","access_level":30,"state":"active"},
+		{"id":4,"username":"minimal","access_level":5,"state":"active"}
+	]`
+	fakeGlab(t, responses)
+	var out bytes.Buffer
+	can, err := run([]string{"acme/demo", "main", "merge"}, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "acme/demo main merge: unprotected (Developers + Maintainers)\n" +
+		"you: project_42_bot_abc (Maintainer), can\ncan: dev (Developer)\n"
+	if !can || out.String() != want {
+		t.Errorf("can = %v, output:\n%s\nwant:\n%s", can, out.String(), want)
+	}
+}
+
+func TestDecideUserGrantRequiresDeveloper(t *testing.T) {
+	r := []protectedBranch{{Name: "main", Push: []accessLevel{{AccessLevel: 40, UserID: ptr(4)}}}}
+	v, err := decide(r, team, "main", "push", nil)
+	if err != nil || len(v.Allowed) != 0 {
+		t.Errorf("allowed = %v, err = %v; a Reporter cannot push even when named", usernames(v.Allowed), err)
+	}
+}
+
+func TestRoleNamesEveryLevel(t *testing.T) {
+	for level, want := range map[int]string{5: "Minimal Access", 30: "Developer", 27: "access level 27"} {
+		if got := roleName(level); got != want {
+			t.Errorf("roleName(%d) = %q, want %q", level, got, want)
+		}
 	}
 }
