@@ -52,6 +52,7 @@ type projectInfo struct {
 	DefaultBranch string    `json:"default_branch"`
 	EmptyRepo     bool      `json:"empty_repo"`
 	Archived      bool      `json:"archived"`
+	DeletionOn    string    `json:"marked_for_deletion_on"`
 	Namespace     namespace `json:"namespace"`
 }
 
@@ -402,8 +403,12 @@ func run(args []string, out io.Writer) (bool, error) {
 			branch = "develop"
 		}
 	}
-	if proj.Archived {
-		fmt.Fprintf(out, "%s is archived: no one can %s\n", proj.Path, action)
+	if proj.Archived || proj.DeletionOn != "" {
+		state := "archived"
+		if proj.DeletionOn != "" {
+			state = "scheduled for deletion"
+		}
+		fmt.Fprintf(out, "%s is %s: no one can %s\n", proj.Path, state, action)
 		return false, nil
 	}
 

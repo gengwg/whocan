@@ -37,7 +37,7 @@ matching access rule winning, push access also granting merge access, the most
 restrictive matching Code Owner rule winning, user-specific and direct-group
 grants, and effective (inherited) member roles. Group grants require active
 Developer-or-higher membership in the granted group itself. No one can merge
-into or push to an archived project. Access-token bot users are hidden, except
+into or push to a project that is archived or scheduled for deletion. Access-token bot users are hidden, except
 that you get an answer when you run it as one.
 
 ## Limits

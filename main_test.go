@@ -578,14 +578,20 @@ func TestRunLoneActionUsesDefaultBranch(t *testing.T) {
 	}
 }
 
-func TestRunArchivedProjectIsReadOnly(t *testing.T) {
-	responses := runResponses("", unprotectedMe)
-	responses["projects/acme%2Fdemo"] = strings.Replace(responses["projects/acme%2Fdemo"], "{", `{"archived":true,`, 1)
-	fakeGlab(t, responses)
-	var out bytes.Buffer
-	can, err := run([]string{"acme/demo", "main", "merge"}, &out)
-	if err != nil || can || !strings.Contains(out.String(), "archived") {
-		t.Errorf("can = %v, err = %v, output = %q", can, err, out.String())
+// GitLab blocks both the same way.
+func TestRunArchivedOrDeletedProjectIsReadOnly(t *testing.T) {
+	for field, want := range map[string]string{
+		`"archived":true`:                       "is archived",
+		`"marked_for_deletion_on":"2026-12-20"`: "is scheduled for deletion",
+	} {
+		responses := runResponses("", unprotectedMe)
+		responses["projects/acme%2Fdemo"] = strings.Replace(responses["projects/acme%2Fdemo"], "{", "{"+field+",", 1)
+		fakeGlab(t, responses)
+		var out bytes.Buffer
+		can, err := run([]string{"acme/demo", "main", "merge"}, &out)
+		if err != nil || can || !strings.Contains(out.String(), want) {
+			t.Errorf("%s: can = %v, err = %v, output = %q", field, can, err, out.String())
+		}
 	}
 }
 
