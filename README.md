@@ -27,7 +27,8 @@ whocan [group/project] [branch] [merge|push]
 
 With no arguments it checks the repo in the current directory. The branch
 defaults to `develop` if the project has one (git-flow), else the project's
-default branch. The action defaults to `merge`.
+default branch. The action defaults to `merge`, and may follow the project
+directly (`whocan group/project push`).
 Exit status is 0 if you can, 1 if you cannot, 2 on error, so scripts can check
 before planning a merge.
 
@@ -35,8 +36,9 @@ It applies GitLab's rules: wildcard protected branches, the most permissive
 matching access rule winning, push access also granting merge access, the most
 restrictive matching Code Owner rule winning, user-specific and direct-group
 grants, and effective (inherited) member roles. Group grants require active
-Developer-or-higher membership in the granted group itself. Access-token bot
-users are hidden.
+Developer-or-higher membership in the granted group itself. No one can merge
+into or push to an archived project. Access-token bot users are hidden, except
+that you get an answer when you run it as one.
 
 ## Limits
 
